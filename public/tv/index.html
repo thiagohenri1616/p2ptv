@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UNIP2</title>
+<!--
+  UNIP2 — aplicativo de compartilhamento de transmissão via P2P (cliente
+  para navegadores antigos de Smart TV).
+
+  100% ES5 + CSS clássico (sem Tailwind/oklch/@layer/CSS vars/grid/sticky)
+  para renderizar corretamente no navegador interno de Smart TVs.
+  Mesmas APIs do app principal (same-origin): /api/auth, /api/channels,
+  /api/epg, /api/stream-url — streams sempre mascarados /api/stream/<token>.
+
+  HLS: nativo (webOS/smart TVs). Fallback hls.js (MSE) apenas em browsers
+  sem HLS nativo (ex.: Chrome de mesa, para testes).
+
+  ESCALA: toda a UI vive num palco fixo de 1120x630 (16:9) ampliado para
+  preencher a tela real da TV (scale-to-fit). Em TVs que reportam 1920x1080
+  a interface é ampliada ~1.71x — resolve o "tudo pequeno no sofá".
+  Botões coloridos do controle ajustam o tamanho (verde - / amarelo + /
+  vermelho restaura), guardado no localStorage. O zoom REDUZ o canvas de
+  design (reflow) em vez de ampliar por cima — nada é cortado.
+-->
+<link rel="stylesheet" href="/tv/tv.css">
+</head>
+<body>
+<div id="stage">
+<script>
+/* Scale-to-fit: aplica ANTES do primeiro paint (script inline no parse).
+   Canvas de design 1120x630 → s = min(w/cw, h/ch), centralizado.
+   Zoom do usuário (teclas coloridas) REDUZ o canvas → a UI reflowa
+   (barra lateral/grade se reorganizam) em vez de cortar as bordas. */
+(function () {
+  var W = 1120, H = 630;
+  function getZoom() {
+    try {
+      var z = parseFloat(localStorage.getItem('p2ptv.zoom'));
+      if (z >= 0.8 && z <= 1.5) return z;
+    } catch (e) {}
+    return 1;
+  }
+  function fit() {
+    var st = document.getElementById('stage');
+    if (!st) return;
+    var z = getZoom();
+    var cw = W / z, ch = H / z;          /* canvas efetivo do zoom */
+    var w = window.innerWidth || document.documentElement.clientWidth || W;
+    var h = window.innerHeight || document.documentElement.clientHeight || H;
+    var s = Math.min(w / cw, h / ch);
+    if (!(s > 0)) s = 1;
+    var x = (w - cw * s) / 2, y = (h - ch * s) / 2;
+    st.style.width = cw + 'px';
+    st.style.height = ch + 'px';
+    var t = 'translate(' + x + 'px,' + y + 'px) scale(' + s + ')';
+    try { st.style.webkitTransform = t; } catch (e) {}
+    try { st.style.transform = t; } catch (e) {}
+  }
+  window.fitStage = fit;
+  fit();
+  window.addEventListener('resize', fit);
+  window.addEventListener('orientationchange', fit);
+})();
+</script>
+
+  <!-- SPLASH / BOOT -->
+  <div id="scr-splash" class="screen">
+    <div class="splash-box">
+      <div class="logo-big"><img src="/unip2-logo.png" alt="UNIP2"></div>
+      <h1>UNIP2</h1>
+      <div class="app-ver">Smart TV LG · v2.0.0</div>
+      <div id="sp-status">Carregando…</div>
+      <div class="spinner" id="sp-spin"></div>
+    </div>
+  </div>
+
+  <!-- LOGIN -->
+  <div id="scr-login" class="screen hidden">
+    <div class="login-card">
+      <div class="logo-mid"><img src="/unip2-logo.png" alt="UNIP2"></div>
+      <h2>UNIP2</h2>
+      <div class="login-sub">Entre com sua conta para assistir · <span class="app-ver-inline">v2.0.0</span></div>
+      <input id="li-email" type="text" autocomplete="off" placeholder="E-mail ou número">
+      <input id="li-pass" type="password" autocomplete="off" placeholder="Senha">
+      <button id="li-btn" type="button">Entrar</button>
+      <div id="li-err"></div>
+      <div class="login-privacy">UNIP2 · aplicativo de compartilhamento de transmissão via P2P</div>
+    </div>
+  </div>
+
+  <!-- GUIA (EPG estilo TiviMate) -->
+  <div id="scr-guide" class="screen hidden">
+    <div id="gh">
+      <div class="gh-brand"><span class="gh-logo"><img src="/unip2-logo.png" alt="UNIP2"></span> UNIP2 <span class="gh-ver">v2.0.0</span></div>
+      <div id="gh-outage" class="hidden">Fonte fora do ar · reconexão automática</div>
+      <div class="gh-right">
+        <span id="gh-user"></span>
+        <span id="gh-clock">--:--</span>
+      </div>
+    </div>
+    <div id="g-body">
+      <div id="g-cats"></div>
+      <div id="g-main">
+        <div id="g-tl"><div id="g-tl-inner"></div></div>
+        <div id="g-canvas">
+          <div id="g-chans"><div id="g-chans-inner"></div></div>
+          <div id="g-grid">
+            <div id="g-grid-inner">
+              <div id="g-now"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div id="g-hint">OK assistir · ←→ mover · botões coloridos: tamanho</div>
+  </div>
+
+  <!-- PLAYER -->
+  <div id="scr-player" class="screen hidden">
+    <video id="pv"></video>
+    <div id="pl-spin"><div class="spinner"></div><div>Sintonizando…</div></div>
+    <div id="pl-err" class="hidden"><div id="pe-msg"></div><div class="pe-hint">Pressione OK para tentar de novo · ← → para voltar</div></div>
+    <div id="pl-banner" class="hidden">
+      <div class="pb-line1">
+        <span id="pb-num"></span>
+        <span id="pb-logo"></span>
+        <span id="pb-name"></span>
+        <span id="pb-cat"></span>
+      </div>
+      <div id="pb-prog"></div>
+      <div class="pb-line2"><span id="pb-time"></span><span id="pb-title"></span></div>
+      <div class="pb-bar"><div id="pb-fill"></div></div>
+    </div>
+    <div id="pl-digits" class="hidden"></div>
+  </div>
+
+  <!-- OVERLAY de transmissões sobre o player -->
+  <div id="scr-overlay" class="hidden">
+    <div id="ov-head">Transmissões</div>
+    <div id="ov-body">
+      <div id="ov-cats"></div>
+      <div id="ov-chans"><div id="ov-chans-inner"></div></div>
+    </div>
+  </div>
+
+  <div id="toast" class="hidden"></div>
+
+</div><!-- /stage -->
+
+  <!-- hls.js SOMENTE em browsers de teste (desktop). TVs (webOS/Tizen etc.)
+       usam HLS nativo — hls.js nem é baixado (zero risco de ES6 em engine velha). -->
+  <script>
+    (function () {
+      var IS_TV = /Web0S|webOS|SmartTV|SmartHub|NetCast|HbbTV|WebAppManager|Tizen/i.test(navigator.userAgent);
+      if (IS_TV) return;
+      if (!window.MediaSource) return;
+      var s = document.createElement('script');
+      s.src = '/tv/vendor/hls.light.min.js';
+      s.onerror = function () {}; // sem hls.js → tela de erro amigável no play
+      document.head.appendChild(s);
+    })();
+  </script>
+  <script src="/tv/tv.js"></script>
+</body>
+</html>
